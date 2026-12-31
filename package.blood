@@ -1,0 +1,6 @@
+Package {
+    name: "bale"
+    version: "0.1.0"
+    entry: "bale.main"
+    deps: [Dep { name: "zip", source: .Blood }]
+}

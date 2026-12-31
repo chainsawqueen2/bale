@@ -1,0 +1,112 @@
+/// `bale`: a simple, safe ZIP/UNZIP CLI with sane defaults.
+namespace bale
+
+/// Create, extract, and list ZIP archives with sane defaults.
+@derive(cli.Command, Eq, Show)
+@cli.Command(
+    name: "bale",
+    version: "0.1.0",
+    after_help: "Examples:\n  bale zip release.zip src README.md\n  bale unzip release.zip -d out\n  bale list release.zip",
+)
+pub enum Cmd {
+    /// Pack files and directories into a .zip archive (recursive by default).
+    @cli.Command(alias: "pack c")
+    Zip {
+        @cli.Command(short: "0", long: "store", help: "Store files without DEFLATE compression")
+        store: bool = false,
+        @cli.Command(short: "f", help: "Overwrite output archive if it already exists")
+        force: bool = false,
+        @cli.Command(short: "v", help: "Print each entry as it is packed")
+        verbose: bool = false,
+        @cli.Command(short: "q", conflicts: "verbose", help: "Suppress summary line")
+        quiet: bool = false,
+        @cli.Command(positional: true, value_name: "ARCHIVE", help: "Output .zip archive path")
+        archive: str,
+        @cli.Command(positional: true, value_name: "PATH", help: "Files or directories to include")
+        inputs: Vec<str>,
+    },
+    /// Safely extract a .zip archive (refuses path traversal and clobbering by default).
+    @cli.Command(alias: "unpack x extract")
+    Unzip {
+        @cli.Command(short: "d", default: ".", value_name: "DIR", help: "Destination directory")
+        dir: str = ".",
+        @cli.Command(short: "f", help: "Overwrite existing files on disk")
+        force: bool = false,
+        @cli.Command(short: "v", help: "Print each entry as it is extracted")
+        verbose: bool = false,
+        @cli.Command(short: "q", conflicts: "verbose", help: "Suppress summary line")
+        quiet: bool = false,
+        @cli.Command(positional: true, value_name: "ARCHIVE", help: "Input .zip archive path")
+        archive: str,
+        @cli.Command(positional: true, value_name: "FILTER", help: "Optional entry paths or directory prefixes to extract")
+        filters: Vec<str>,
+    },
+    /// List entries, sizes, and compression ratio of a .zip archive.
+    @cli.Command(alias: "ls l")
+    List {
+        @cli.Command(positional: true, value_name: "ARCHIVE", help: "Input .zip archive path")
+        archive: str,
+    },
+}
+
+/// Execute one parsed `Cmd`, writing output to `Stdio` and returning a process exit code.
+pub fn execute(cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        match cmd {
+            .Zip { store, force, verbose, quiet, archive, inputs } => {
+                let summary = pack_paths(
+                    archive,
+                    inputs,
+                    PackConfig { store_only: store, force, verbose },
+                )?
+                if !quiet {
+                    let noun: str = if summary.entries == 1 { "entry" } else { "entries" }
+                    let msg = "packed ${summary.entries} $noun into $archive (${format_bytes(summary.plain_bytes)} -> ${format_bytes(summary.archive_bytes)}, ${format_saved(summary.plain_bytes, summary.archive_bytes)})\n"
+                    let _ = std.sys.Stdio.write_out_or_broken_pipe(msg)?
+                }
+            }
+            .Unzip { dir, force, verbose, quiet, archive, filters } => {
+                let summary = unpack_archive(
+                    archive,
+                    dir,
+                    filters,
+                    UnpackConfig { force, verbose },
+                )?
+                if !quiet {
+                    let noun: str = if summary.entries == 1 { "entry" } else { "entries" }
+                    let msg = "extracted ${summary.entries} $noun from $archive into $dir (${format_bytes(summary.plain_bytes)})\n"
+                    let _ = std.sys.Stdio.write_out_or_broken_pipe(msg)?
+                }
+            }
+            .List { archive } => {
+                let table = render_archive_list(archive)?
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(table)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bale: ${format_io_error(std.sys.IoError { kind, path })}")
+            1
+        }
+        err => {
+            std.sys.Stdio.eprintln("bale: ${format_error(err)}")
+            1
+        }
+    }
+}
+
+/// Run `bale` from argv tokens (without program name), for both `main` and CLI tests.
+pub fn run_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed = try {
+        cli.parse<Cmd>(args)?
+    } catch {
+        u => return cli.report(move u),
+    }
+    execute(parsed)
+}
+
+/// Program entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_args(std.os.args())
+}
