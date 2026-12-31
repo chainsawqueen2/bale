@@ -1,0 +1,598 @@
+/// Core ZIP packing, safe extraction, and listing routines for `bale`.
+namespace bale
+
+/// Generous bounded reader limits for everyday CLI archives while keeping zip-bomb protection.
+priv const CLI_ZIP_OPTIONS: zip.Options = zip.Options {
+    max_entries: 65_536,
+    max_archive_bytes: 536_870_912,
+    max_entry_bytes: 268_435_456,
+    max_inflated_bytes: 1_073_741_824,
+    max_inflate_bytes: 268_435_456,
+}
+
+/// Errors produced by `bale` archive and validation operations.
+@derive(Eq, Show)
+pub enum BaleError {
+    NoInputs,
+    ArchiveExists { path: str },
+    TargetExists { path: str },
+    UnsafePath { path: str },
+    FilterNotFound { pattern: str },
+    UnsupportedFile { path: str },
+    Zip { path: str, err: zip.Error },
+}
+
+/// Result summary for a completed `zip` operation.
+@derive(Eq, Show, Copy)
+pub struct PackSummary {
+    pub entries: u64,
+    pub plain_bytes: u64,
+    pub archive_bytes: u64,
+    pub skipped_symlinks: u64,
+}
+
+/// Result summary for a completed `unzip` operation.
+@derive(Eq, Show, Copy)
+pub struct UnpackSummary {
+    pub entries: u64,
+    pub plain_bytes: u64,
+}
+
+/// Options controlling `pack_paths`.
+@derive(Eq, Show, Copy)
+pub struct PackConfig {
+    pub store_only: bool = false,
+    pub force: bool = false,
+    pub verbose: bool = false,
+}
+
+/// Options controlling `unpack_archive`.
+@derive(Eq, Show, Copy)
+pub struct UnpackConfig {
+    pub force: bool = false,
+    pub verbose: bool = false,
+}
+
+/// Render a human-readable diagnostic message for `err`.
+pub fn format_error(err: BaleError) -> str {
+    match err {
+        .NoInputs => "no input paths specified (pass at least one file or directory)",
+        .ArchiveExists { path } => "output archive '$path' already exists (pass -f to overwrite)",
+        .TargetExists { path } => "destination '$path' already exists (pass -f to overwrite)",
+        .UnsafePath { path } => "refusing unsafe archive entry path '$path'",
+        .FilterNotFound { pattern } => "no archive entry matched '$pattern'",
+        .UnsupportedFile { path } => "cannot archive special file '$path'",
+        .Zip { path, err: zip_err } => "zip error in '$path': ${format_zip_error(zip_err)}",
+    }
+}
+
+/// Render a human-readable diagnostic message for `std.sys.IoError`.
+pub fn format_io_error(err: std.sys.IoError) -> str {
+    let why: str = match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .NotPermitted => "operation not permitted",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "resource temporarily unavailable",
+        .Other { code } => "os error $code",
+    }
+    if err.path.is_empty() { why } else { "'${err.path}': $why" }
+}
+
+priv fn format_zip_error(err: zip.Error) -> str {
+    match err {
+        .Truncated => "truncated archive",
+        .Malformed => "malformed ZIP data",
+        .InvalidName { len } => "invalid entry name (length $len)",
+        .DuplicateEntry => "duplicate entry name in central directory",
+        .Overlap => "overlapping entry byte ranges",
+        .Unsupported { feature } => "unsupported ZIP feature ($feature)",
+        .TooManyEntries { count, limit } => "too many entries ($count exceeds limit $limit)",
+        .ArchiveTooLarge { size, limit } => "archive too large ($size B exceeds limit $limit B)",
+        .EntryTooLarge { size, limit } => "entry too large ($size B exceeds limit $limit B)",
+        .AggregateTooLarge { limit, .. } => "total uncompressed size exceeds limit ($limit B)",
+        .InflatedTooLarge { limit } => "inflated output exceeds limit ($limit B)",
+        .SizeMismatch => "uncompressed size mismatch",
+        .CrcMismatch => "CRC-32 checksum mismatch (corrupt data)",
+        .Missing => "entry missing from archive",
+    }
+}
+
+/// Format a byte count using compact binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1_024 {
+        return "$bytes B"
+    }
+    if bytes < 1_048_576 {
+        return format_scaled(bytes, 1_024, "KiB")
+    }
+    if bytes < 1_073_741_824 {
+        return format_scaled(bytes, 1_048_576, "MiB")
+    }
+    format_scaled(bytes, 1_073_741_824, "GiB")
+}
+
+priv fn format_scaled(bytes: u64, unit: u64, label: str) -> str {
+    let tenths: u64 = (bytes * 10 + unit / 2) / unit
+    let whole: u64 = tenths / 10
+    let frac: u64 = tenths % 10
+    "$whole.$frac $label"
+}
+
+/// Format compression savings percentage (`"64.2% saved"` or `"0.0% saved"`).
+pub fn format_saved(plain: u64, packed: u64) -> str {
+    if plain == 0 || packed >= plain {
+        return "0.0% saved"
+    }
+    let saved: u64 = plain - packed
+    let tenths: u64 = (saved * 1_000 + plain / 2) / plain
+    let whole: u64 = tenths / 10
+    let frac: u64 = tenths % 10
+    "$whole.$frac% saved"
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = std.text.repeat(" ", width - text.len())
+    out.push(text)
+    out
+}
+
+/// Validate and normalize an archive entry path for safe extraction (Zip-Slip defense).
+/// Returns `(clean_relative_path, is_dir)`. An empty `clean_relative_path` with `is_dir == true`
+/// represents a harmless `./` directory entry.
+pub fn sanitize_extract_path(raw: str) -> (str, bool) fails { BaleError } {
+    if raw.is_empty() {
+        fail BaleError.UnsafePath { path: raw.clone() }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == '\0' {
+            fail BaleError.UnsafePath { path: raw.clone() }
+        }
+    }
+    let unified: str = std.text.replace_ascii_byte(raw, '\\', '/')
+    if unified.starts_with("/") {
+        fail BaleError.UnsafePath { path: raw.clone() }
+    }
+    if unified.len() >= 2 && unified.byte(1) == ':' {
+        fail BaleError.UnsafePath { path: raw.clone() }
+    }
+    let is_dir: bool = unified.ends_with("/")
+    let clean: str = ""
+    for seg in unified.split("/") {
+        if seg.is_empty() || seg == "." {
+            // Skip redundant slashes and current-dir markers.
+        } else if seg == ".." {
+            fail BaleError.UnsafePath { path: raw.clone() }
+        } else {
+            if seg.contains(":") && clean.is_empty() {
+                // Guard against alternate Windows drive/scheme-like first components.
+                fail BaleError.UnsafePath { path: raw.clone() }
+            }
+            if !clean.is_empty() {
+                clean.push("/")
+            }
+            clean.push(seg)
+        }
+    }
+    if clean.is_empty() && !is_dir {
+        fail BaleError.UnsafePath { path: raw.clone() }
+    }
+    (clean, is_dir)
+}
+
+/// Compute the initial in-archive path prefix for a user-supplied input operand.
+/// Keeps clean relative paths (`src/lib.blood` -> `src/lib.blood`), folds `.` to `""` so
+/// `bale zip out.zip .` stores entries at the archive root, and roots absolute or `..`-prefixed
+/// operands at their basename so archives never record host-escaping paths.
+pub fn archive_root_name(input: str) -> str fails { BaleError } {
+    let unified: str = std.text.replace_ascii_byte(input, '\\', '/')
+    let norm: str = std.path.normalize(unified)
+    if norm == "." {
+        return ""
+    }
+    if norm == "/" || norm == ".." {
+        fail BaleError.UnsafePath { path: input.clone() }
+    }
+    let needs_basename: bool = norm.starts_with("/") || norm.starts_with("../") || (norm.len() >= 2 && norm.byte(1) == ':')
+    if needs_basename {
+        let leaf: str = std.path.file_name(norm) catch {
+            NotFound => fail BaleError.UnsafePath { path: input.clone() },
+        }
+        return leaf
+    }
+    norm
+}
+
+priv struct PackState {
+    archive_norm: str,
+    archive_id: Option<std.sys.FileId>,
+    store_only: bool,
+    verbose: bool,
+    entries_added: u64 = 0,
+    plain_bytes: u64 = 0,
+    skipped_symlinks: u64 = 0,
+}
+
+priv fn is_output_archive(fs_path: str, st: std.sys.Stat, state: PackState) -> bool {
+    if std.path.normalize(fs_path) == state.archive_norm {
+        return true
+    }
+    if state.archive_id is .Some(target_id) {
+        if st.file_id() is .Some(cand_id) {
+            if cand_id == target_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn put_file_entry(
+    mut archive: zip.Archive,
+    archive_label: str,
+    entry_path: str,
+    plain: [u8],
+    mut state: PackState,
+) needs { std.sys.Stdio } fails { BaleError, std.sys.IoError } {
+    let existed: bool = archive.find(entry_path).is_some()
+    let use_stored: bool = state.store_only || plain.is_empty()
+    let chosen: zip.Method = if use_stored {
+        try {
+            archive.put(entry_path, plain, .Stored)?
+        } catch {
+            err => fail BaleError.Zip { path: archive_label.clone(), err },
+        }
+        zip.Method.Stored
+    } else {
+        try {
+            archive.put(entry_path, plain, .Deflated)?
+        } catch {
+            err => fail BaleError.Zip { path: archive_label.clone(), err },
+        }
+        let idx: u64 = archive.find(entry_path) ?? 0
+        let packed_len: u64 = archive.entries()[idx].raw_compressed.len()
+        if packed_len >= plain.len() {
+            try {
+                archive.put(entry_path, plain, .Stored)?
+            } catch {
+                err => fail BaleError.Zip { path: archive_label.clone(), err },
+            }
+            zip.Method.Stored
+        } else {
+            zip.Method.Deflated
+        }
+    }
+    if !existed {
+        state.entries_added += 1
+    }
+    state.plain_bytes += plain.len()
+    if state.verbose {
+        let idx: u64 = archive.find(entry_path) ?? 0
+        let packed_len: u64 = archive.entries()[idx].raw_compressed.len()
+        let tag: str = match chosen {
+            .Stored => "  stored    ",
+            .Deflated => "  deflated  ",
+        }
+        let line = "$tag$entry_path (${format_bytes(plain.len())} -> ${format_bytes(packed_len)})\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    }
+}
+
+priv fn put_empty_dir_entry(
+    mut archive: zip.Archive,
+    archive_label: str,
+    dir_prefix: str,
+    mut state: PackState,
+) needs { std.sys.Stdio } fails { BaleError, std.sys.IoError } {
+    let entry_path = "$dir_prefix/"
+    let existed: bool = archive.find(entry_path).is_some()
+    try {
+        archive.put(entry_path, b"", .Stored)?
+    } catch {
+        err => fail BaleError.Zip { path: archive_label.clone(), err },
+    }
+    if !existed {
+        state.entries_added += 1
+    }
+    if state.verbose {
+        let line = "  stored    $entry_path (dir)\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    }
+}
+
+priv fn walk_and_pack(
+    mut archive: zip.Archive,
+    archive_label: str,
+    fs_path: str,
+    zip_path: str,
+    mut state: PackState,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { BaleError, std.sys.IoError } {
+    let st = std.sys.Fs.lstat(fs_path)?
+    if is_output_archive(fs_path, st, state) {
+        return 0
+    }
+    match st.kind {
+        .Symlink => {
+            state.skipped_symlinks += 1
+            std.sys.Stdio.eprintln("bale: skipping symlink '$fs_path'")
+            0
+        }
+        .Other => fail BaleError.UnsupportedFile { path: fs_path.clone() },
+        .File => {
+            let entry_name: str = if zip_path.is_empty() {
+                std.path.file_name(std.path.normalize(fs_path)) catch {
+                    NotFound => fail BaleError.UnsafePath { path: fs_path.clone() },
+                }
+            } else {
+                zip_path.clone()
+            }
+            let bytes = std.sys.Fs.read(fs_path)?
+            put_file_entry(mut archive, archive_label, entry_name, bytes, mut state)?
+            1
+        }
+        .Dir => {
+            let listing = std.sys.Fs.list(fs_path)?
+            listing.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            let added_in_dir: u64 = 0
+            for item in listing {
+                let child_fs: str = std.path.join(fs_path, item.name)
+                let child_zip: str = if zip_path.is_empty() {
+                    item.name.clone()
+                } else {
+                    std.path.join(zip_path, item.name)
+                }
+                added_in_dir += walk_and_pack(mut archive, archive_label, child_fs, child_zip, mut state)?
+            }
+            if added_in_dir == 0 && !zip_path.is_empty() {
+                put_empty_dir_entry(mut archive, archive_label, zip_path, mut state)?
+                return 1
+            }
+            added_in_dir
+        }
+    }
+}
+
+/// Pack `inputs` (files and/or directories) into a ZIP file at `archive_path`.
+pub fn pack_paths(
+    archive_path: str,
+    inputs: [str],
+    cfg: PackConfig,
+) -> PackSummary needs { std.sys.Fs, std.sys.Stdio } fails { BaleError, std.sys.IoError } {
+    if inputs.is_empty() {
+        fail BaleError.NoInputs
+    }
+    let exists: bool = std.sys.Fs.exists(archive_path)?
+    if exists && !cfg.force {
+        fail BaleError.ArchiveExists { path: archive_path.clone() }
+    }
+    let archive_id: Option<std.sys.FileId> = if exists {
+        let st = std.sys.Fs.lstat(archive_path)?
+        if st.kind is .Dir {
+            fail std.sys.IoError { kind: .IsDir, path: archive_path.clone() }
+        }
+        st.file_id()
+    } else {
+        .None
+    }
+    let state = PackState {
+        archive_norm: std.path.normalize(std.text.replace_ascii_byte(archive_path, '\\', '/')),
+        archive_id,
+        store_only: cfg.store_only,
+        verbose: cfg.verbose,
+    }
+    let archive = zip.Archive.new()
+    for input in inputs {
+        let root_zip = archive_root_name(input)?
+        let _ = walk_and_pack(mut archive, archive_path, input, root_zip, mut state)?
+    }
+    if std.path.parent_view(archive_path) is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent.to_owned())?
+        }
+    }
+    let encoded: Vec<u8> = archive.to_bytes()
+    let archive_bytes: u64 = encoded.len()
+    std.sys.Fs.write_atomic(archive_path, encoded)?
+    PackSummary {
+        entries: state.entries_added,
+        plain_bytes: state.plain_bytes,
+        archive_bytes,
+        skipped_symlinks: state.skipped_symlinks,
+    }
+}
+
+priv fn entry_matches_one_filter(clean_path: str, raw_filter: str) -> bool {
+    let norm_f: str = std.path.normalize(std.text.replace_ascii_byte(raw_filter, '\\', '/'))
+    if norm_f == "." || clean_path == norm_f {
+        return true
+    }
+    let prefix = "$norm_f/"
+    clean_path.starts_with(prefix)
+}
+
+priv fn entry_matches_filters(clean_path: str, filters: [str]) -> bool {
+    if filters.is_empty() {
+        return true
+    }
+    for raw_filter in filters {
+        if entry_matches_one_filter(clean_path, raw_filter) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_no_symlink_ancestors(base_dir: str, rel_clean: str) needs { std.sys.Fs } fails { BaleError, std.sys.IoError } {
+    if rel_clean.is_empty() {
+        return
+    }
+    let cur: str = base_dir.clone()
+    for seg in rel_clean.split("/") {
+        cur = std.path.join(cur, seg)
+        if std.sys.Fs.exists(cur)? {
+            let st = std.sys.Fs.lstat(cur)?
+            if st.kind is .Symlink {
+                fail BaleError.UnsafePath { path: rel_clean.clone() }
+            }
+        }
+    }
+}
+
+priv struct PlannedExtract {
+    index: u64,
+    entry_path: str,
+    dest_path: str,
+    rel_clean: str,
+    is_dir: bool,
+}
+
+/// Extract entries from `archive_path` into `dest_dir`, optionally restricted to `filters`.
+/// Validates every target path and checks overwrite conflicts before modifying disk.
+pub fn unpack_archive(
+    archive_path: str,
+    dest_dir: str,
+    filters: [str],
+    cfg: UnpackConfig,
+) -> UnpackSummary needs { std.sys.Fs, std.sys.Stdio } fails { BaleError, std.sys.IoError } {
+    let raw_zip = std.sys.Fs.read(archive_path)?
+    let archive = try {
+        zip.Archive.from_bytes_with(raw_zip, CLI_ZIP_OPTIONS)?
+    } catch {
+        err => fail BaleError.Zip { path: archive_path.clone(), err },
+    }
+    let entries: [zip.Entry] = archive.entries()
+    let matched_filter: Vec<bool> = Vec.filled<bool>(filters.len(), false)
+    let plan: Vec<PlannedExtract> = Vec.with_capacity<PlannedExtract>(entries.len())
+
+    // Phase 1: Validate every entry path and check overwrite conflicts up front.
+    for i in 0..entries.len() {
+        let entry_path: str = entries[i].path.clone()
+        let (clean, is_dir) = sanitize_extract_path(entry_path)?
+        if entry_matches_filters(clean, filters) {
+            for f_idx in 0..filters.len() {
+                if entry_matches_one_filter(clean, filters[f_idx]) {
+                    matched_filter[f_idx] = true
+                }
+            }
+            let dest_path: str = if clean.is_empty() {
+                dest_dir.clone()
+            } else if dest_dir == "." {
+                clean.clone()
+            } else {
+                std.path.join(dest_dir, clean)
+            }
+            ensure_no_symlink_ancestors(dest_dir, clean)?
+            if !is_dir && !cfg.force {
+                if std.sys.Fs.exists(dest_path)? {
+                    fail BaleError.TargetExists { path: dest_path }
+                }
+            }
+            plan.push(PlannedExtract {
+                index: i,
+                entry_path,
+                dest_path,
+                rel_clean: clean,
+                is_dir,
+            })
+        }
+    }
+
+    for f_idx in 0..filters.len() {
+        if !matched_filter[f_idx] {
+            fail BaleError.FilterNotFound { pattern: filters[f_idx].clone() }
+        }
+    }
+
+    // Phase 2: Decode and write validated entries, reusing one inflate scratch buffer.
+    if dest_dir != "." && !dest_dir.is_empty() {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.new<u8>()
+    let total_plain: u64 = 0
+    for item in plan {
+        if item.is_dir {
+            if !item.dest_path.is_empty() && item.dest_path != "." {
+                std.sys.Fs.make_dir_all(item.dest_path)?
+            }
+            if cfg.verbose {
+                let line = "  created    ${item.dest_path}/\n"
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+            }
+        } else {
+            if std.path.parent_view(item.dest_path) is .Some(parent) {
+                if !parent.is_empty() && parent != "." {
+                    std.sys.Fs.make_dir_all(parent.to_owned())?
+                }
+            }
+            ensure_no_symlink_ancestors(dest_dir, item.rel_clean)?
+            buf.clear()
+            let written: u64 = try {
+                archive.bytes_at_into(item.index, CLI_ZIP_OPTIONS, mut scratch, mut buf)?
+            } catch {
+                err => fail BaleError.Zip { path: "${archive_path}:${item.entry_path}", err },
+            }
+            total_plain += written
+            std.sys.Fs.write_atomic(item.dest_path, buf)?
+            if cfg.verbose {
+                let line = "  extracted  ${item.dest_path} (${format_bytes(written)})\n"
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+            }
+        }
+    }
+
+    UnpackSummary {
+        entries: plan.len(),
+        plain_bytes: total_plain,
+    }
+}
+
+/// Read `archive_path` and render a human-friendly table of its contents.
+pub fn render_archive_list(archive_path: str) -> str needs { std.sys.Fs } fails { BaleError, std.sys.IoError } {
+    let raw_zip = std.sys.Fs.read(archive_path)?
+    let archive = try {
+        zip.Archive.from_bytes_with(raw_zip, CLI_ZIP_OPTIONS)?
+    } catch {
+        err => fail BaleError.Zip { path: archive_path.clone(), err },
+    }
+    format_archive_table(archive)
+}
+
+/// Format a parsed `zip.Archive` as an aligned listing table.
+pub fn format_archive_table(archive: zip.Archive) -> str {
+    let entries: [zip.Entry] = archive.entries()
+    if entries.is_empty() {
+        return "0 entries (empty archive)\n"
+    }
+    let out: str = "     PLAIN      PACKED  METHOD    PATH\n"
+    out.push("----------  ----------  --------  ----\n")
+    let total_plain: u64 = 0
+    let total_packed: u64 = 0
+    for entry in entries {
+        let plain: u64 = entry.uncompressed_size
+        let packed: u64 = entry.raw_compressed.len()
+        total_plain += plain
+        total_packed += packed
+        let col_plain = pad_left(format_bytes(plain), 10)
+        let col_packed = pad_left(format_bytes(packed), 10)
+        let col_method: str = match entry.method {
+            .Stored => "stored  ",
+            .Deflated => "deflated",
+        }
+        out.push("$col_plain  $col_packed  $col_method  ${entry.path}\n")
+    }
+    out.push("----------  ----------  --------  ----\n")
+    let noun: str = if entries.len() == 1 { "entry" } else { "entries" }
+    out.push("${entries.len()} $noun, ${format_bytes(total_plain)} plain -> ${format_bytes(total_packed)} packed (${format_saved(total_plain, total_packed)})\n")
+    out
+}

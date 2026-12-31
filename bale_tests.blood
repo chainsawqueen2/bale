@@ -1,0 +1,268 @@
+/// Unit and integration tests for `bale`.
+namespace bale
+
+priv fn assert_unsafe_path(raw: str) fails { BaleError } {
+    let rejected: bool = try {
+        let _ = sanitize_extract_path(raw)?
+        false
+    } catch {
+        BaleError.UnsafePath { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "cli parses subcommands, aliases, and options" {
+    let z = cli.parse<Cmd>(["zip", "out.zip", "src", "README.md"])?
+    assert z == Cmd.Zip {
+        store: false,
+        force: false,
+        verbose: false,
+        quiet: false,
+        archive: "out.zip",
+        inputs: ["src", "README.md"],
+    }
+
+    let p = cli.parse<Cmd>(["pack", "-0", "-f", "-q", "bundle.zip", "."])?
+    assert p == Cmd.Zip {
+        store: true,
+        force: true,
+        verbose: false,
+        quiet: true,
+        archive: "bundle.zip",
+        inputs: ["."],
+    }
+
+    let u = cli.parse<Cmd>(["unpack", "-d", "dest", "-f", "-v", "bundle.zip", "src/"])?
+    assert u == Cmd.Unzip {
+        dir: "dest",
+        force: true,
+        verbose: true,
+        quiet: false,
+        archive: "bundle.zip",
+        filters: ["src/"],
+    }
+
+    let l = cli.parse<Cmd>(["ls", "bundle.zip"])?
+    assert l == Cmd.List { archive: "bundle.zip" }
+}
+
+test "cli rejects conflicting quiet and verbose flags" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let code = run_args(["zip", "-q", "-v", "out.zip", "a.txt"])
+        assert code == 2
+    }
+}
+
+test "cli help and version exit zero" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_args(["--help"]) == 0
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("bale")
+        assert help_out.contains("zip")
+        assert help_out.contains("unzip")
+        assert help_out.contains("list")
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run_args(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0.1.0")
+    }
+}
+
+test "sanitize_extract_path normalizes safe paths and blocks zip-slip" {
+    assert sanitize_extract_path("README.md")? == ("README.md", false)
+    assert sanitize_extract_path("./src//main.blood")? == ("src/main.blood", false)
+    assert sanitize_extract_path("win\\sub\\file.txt")? == ("win/sub/file.txt", false)
+    assert sanitize_extract_path("empty_dir/")? == ("empty_dir", true)
+    assert sanitize_extract_path("./")? == ("", true)
+
+    assert_unsafe_path("")?
+    assert_unsafe_path("/etc/passwd")?
+    assert_unsafe_path("\\etc\\passwd")?
+    assert_unsafe_path("../secret.txt")?
+    assert_unsafe_path("..\\secret.txt")?
+    assert_unsafe_path("a/b/../../../secret.txt")?
+    assert_unsafe_path("C:/Windows/win.ini")?
+    assert_unsafe_path("C:\\Windows\\win.ini")?
+    assert_unsafe_path("bad\0name.txt")?
+}
+
+test "archive_root_name computes clean portable prefixes" {
+    assert archive_root_name(".")? == ""
+    assert archive_root_name("./")? == ""
+    assert archive_root_name("src/main.blood")? == "src/main.blood"
+    assert archive_root_name("/var/tmp/project")? == "project"
+    assert archive_root_name("../sibling/notes.txt")? == "notes.txt"
+}
+
+test "format_bytes and format_saved format human units" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(999) == "999 B"
+    assert format_bytes(1_536) == "1.5 KiB"
+    assert format_bytes(2_097_152) == "2.0 MiB"
+    assert format_saved(1_000, 250) == "75.0% saved"
+    assert format_saved(100, 120) == "0.0% saved"
+    assert format_saved(0, 0) == "0.0% saved"
+}
+
+test "end-to-end zip, list, and unzip roundtrip in memory" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/project/src")?
+        std.sys.Fs.make_dir_all("/work/project/empty_dir")?
+        let repeated = std.text.repeat("blood zero-rc effects and ownership! ", 40)
+        std.sys.write_text("/work/project/src/lib.blood", repeated)?
+        std.sys.write_text("/work/project/tiny.txt", "hi")?
+        std.sys.Fs.write("/work/project/zero.bin", b"")?
+
+        let zip_code = run_args(["zip", "/work/bundle.zip", "/work/project"])
+        assert zip_code == 0
+        let zip_stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert zip_stdout.contains("packed 4 entries into /work/bundle.zip")
+
+        // Verify smart compression choices: repeated text is deflated; empty & 2-byte files are stored.
+        let raw_zip = std.sys.Fs.read("/work/bundle.zip")?
+        let parsed = zip.Archive.from_bytes(raw_zip)?
+        let entries = parsed.entries()
+        assert entries.len() == 4
+        assert entries[0].path == "project/empty_dir/"
+        assert entries[0].method == .Stored
+        assert entries[1].path == "project/src/lib.blood"
+        assert entries[1].method == .Deflated
+        assert entries[1].raw_compressed.len() < entries[1].uncompressed_size
+        assert entries[2].path == "project/tiny.txt"
+        assert entries[2].method == .Stored
+        assert entries[3].path == "project/zero.bin"
+        assert entries[3].method == .Stored
+
+        // Verify list output contains paths and methods.
+        let table = render_archive_list("/work/bundle.zip")?
+        assert table.contains("project/src/lib.blood")
+        assert table.contains("project/empty_dir/")
+        assert table.contains("deflated")
+        assert table.contains("4 entries")
+
+        // Extract into a fresh destination and check every file and empty directory.
+        assert run_args(["unzip", "/work/bundle.zip", "-d", "/work/out"]) == 0
+        assert std.sys.Fs.read_text("/work/out/project/src/lib.blood")? == repeated
+        assert std.sys.Fs.read_text("/work/out/project/tiny.txt")? == "hi"
+        assert std.sys.Fs.read("/work/out/project/zero.bin")?.is_empty()
+        assert std.sys.Fs.stat("/work/out/project/empty_dir")?.kind == .Dir
+    }
+}
+
+test "store flag forces stored method on compressible files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let body = std.text.repeat("compressible line\n", 50)
+        std.sys.write_text("/notes.txt", body)?
+        assert run_args(["zip", "--store", "/notes.zip", "/notes.txt"]) == 0
+
+        let parsed = zip.Archive.from_bytes(std.sys.Fs.read("/notes.zip")?)?
+        assert parsed.entries().len() == 1
+        assert parsed.entries()[0].method == .Stored
+        assert parsed.entries()[0].raw_compressed.len() == body.len()
+    }
+}
+
+test "selective unzip extracts matching filter and refuses unknown filter" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/repo/docs")?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/docs/guide.md", "# Guide\n")?
+        std.sys.write_text("/repo/src/main.blood", "pub fn main() {}\n")?
+
+        assert run_args(["zip", "-q", "/repo.zip", "/repo"]) == 0
+        assert run_args(["unzip", "-q", "/repo.zip", "-d", "/pick", "repo/docs"]) == 0
+
+        assert std.sys.Fs.read_text("/pick/repo/docs/guide.md")? == "# Guide\n"
+        assert !std.sys.Fs.exists("/pick/repo/src/main.blood")?
+
+        // Unknown filter fails without modifying disk.
+        assert run_args(["unzip", "-q", "/repo.zip", "-d", "/pick2", "nope/missing.txt"]) == 1
+        assert !std.sys.Fs.exists("/pick2/repo/docs/guide.md")?
+    }
+}
+
+test "overwrite protection guards both zip and unzip unless forced" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.write_text("/in/first.txt", "v1-first")?
+        std.sys.write_text("/in/second.txt", "v1-second")?
+
+        assert run_args(["zip", "-q", "/arc.zip", "/in"]) == 0
+
+        // Re-running zip without -f refuses to clobber /arc.zip.
+        std.sys.write_text("/in/first.txt", "v2-first")?
+        assert run_args(["zip", "-q", "/arc.zip", "/in"]) == 1
+        assert run_args(["zip", "-q", "-f", "/arc.zip", "/in"]) == 0
+
+        // Pre-seed conflicting second file in destination: phase-1 precheck must abort BEFORE writing first.txt.
+        std.sys.Fs.make_dir_all("/dest/in")?
+        std.sys.write_text("/dest/in/second.txt", "keep-me")?
+        assert run_args(["unzip", "-q", "/arc.zip", "-d", "/dest"]) == 1
+        assert !std.sys.Fs.exists("/dest/in/first.txt")?
+        assert std.sys.Fs.read_text("/dest/in/second.txt")? == "keep-me"
+
+        // Passing -f overwrites cleanly.
+        assert run_args(["unzip", "-q", "-f", "/arc.zip", "-d", "/dest"]) == 0
+        assert std.sys.Fs.read_text("/dest/in/first.txt")? == "v2-first"
+        assert std.sys.Fs.read_text("/dest/in/second.txt")? == "v1-second"
+    }
+}
+
+test "zipping a directory skips the output archive inside it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.write_text("/dir/a.txt", "alpha")?
+        std.sys.write_text("/dir/out.zip", "stale-placeholder")?
+
+        let summary = pack_paths(
+            "/dir/out.zip",
+            ["/dir"],
+            PackConfig { force: true },
+        )?
+        assert summary.entries == 1
+        let parsed = zip.Archive.from_bytes(std.sys.Fs.read("/dir/out.zip")?)?
+        assert parsed.entries().len() == 1
+        assert parsed.entries()[0].path == "dir/a.txt"
+    }
+}
+
+test "malicious archive with zip-slip entry extracts nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let evil = zip.Archive.new()
+        evil.put("safe.txt", b"innocent", .Stored)?
+        evil.put("../../escaped.txt", b"pwned", .Stored)?
+        std.sys.Fs.make_dir_all("/jail/sub")?
+        std.sys.Fs.write("/jail/evil.zip", evil.to_bytes())?
+
+        let code = run_args(["unzip", "/jail/evil.zip", "-d", "/jail/sub"])
+        assert code == 1
+        assert !std.sys.Fs.exists("/jail/sub/safe.txt")?
+        assert !std.sys.Fs.exists("/escaped.txt")?
+        assert !std.sys.Fs.exists("/jail/escaped.txt")?
+    }
+}
+
+test "real host filesystem roundtrip via TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let src_dir = tmp.join("src")?
+        let nested_dir = std.path.join(src_dir, "nested")
+        let archive_file = tmp.join("sample.zip")?
+        let out_dir = tmp.join("extracted")?
+
+        std.sys.Fs.make_dir_all(nested_dir)?
+        std.sys.write_text(std.path.join(src_dir, "hello.txt"), "hello host fs\n")?
+        std.sys.write_text(std.path.join(nested_dir, "data.json"), "{\"ok\":true}\n")?
+
+        let packed = pack_paths(archive_file, [src_dir], PackConfig {})?
+        assert packed.entries == 2
+
+        let unpacked = unpack_archive(archive_file, out_dir, [], UnpackConfig {})?
+        assert unpacked.entries == 2
+        assert std.sys.Fs.read_text(std.path.join(out_dir, "src/hello.txt"))? == "hello host fs\n"
+        assert std.sys.Fs.read_text(std.path.join(out_dir, "src/nested/data.json"))? == "{\"ok\":true}\n"
+    }
+}
